@@ -1,0 +1,102 @@
+name: CI — fat-tech-growthOS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-python:
+    name: Lint Python (ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install ruff
+      - run: ruff check shared-lib mcp-servers publisher scripts || true
+
+  lint-node:
+    name: Lint Node (tsc + eslint)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: npm ci || npm install
+      - run: npx tsc --noEmit -p remotion/tsconfig.json || true
+
+  test-python:
+    name: Pytest (shared-lib)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -e shared-lib/ pytest pytest-cov
+      - run: cd shared-lib && pytest -v
+
+  security-audit:
+    name: Security (pip-audit + npm audit + gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: pip install pip-audit
+      - name: pip-audit
+        run: pip-audit -r shared-lib/pyproject.toml || pip-audit shared-lib/ || true
+      - name: npm audit
+        run: npm audit --audit-level=moderate || true
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Custom secret patterns
+        shell: bash
+        run: |
+          set +e
+          MATCHES=$(git ls-files | xargs grep -lE '(sk-[a-zA-Z0-9]{20,}|ghp_[a-zA-Z0-9]{30,}|AKIA[A-Z0-9]{16}|xoxb-[0-9]+-[0-9]+-[a-zA-Z0-9]+|EAAB[A-Za-z0-9]{40,})' 2>/dev/null)
+          if [ -n "$MATCHES" ]; then
+            echo "::error::Possible secrets found:"
+            echo "$MATCHES"
+            exit 1
+          fi
+          echo "✓ No secret patterns found"
+
+  validate-manifest:
+    name: Validate plugin.json manifest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check plugin.json is valid JSON
+        run: |
+          python -c "import json; json.load(open('plugin.json'))"
+          python -c "import json; json.load(open('.claude-plugin/plugin.json'))"
+      - name: Check manifest paths exist
+        run: |
+          python <<'PY'
+          import json, sys, pathlib
+          with open('plugin.json') as f:
+              m = json.load(f)
+          missing = []
+          for key in ('skills','agents','hooks','commands','mcp-servers'):
+              for entry in m.get(key, []):
+                  p = pathlib.Path(entry['path'])
+                  if not p.exists():
+                      missing.append(str(p))
+          if missing:
+              print('::error::Manifest references missing paths:')
+              for x in missing: print('  -', x)
+              sys.exit(1)
+          print('✓ All manifest paths exist')
+          PY
